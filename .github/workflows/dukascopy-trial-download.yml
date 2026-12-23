@@ -1,0 +1,90 @@
+name: Dukascopy trial download
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_date:
+        description: First date (UTC), format yyyy-mm-dd
+        required: true
+        default: "2025-01-01"
+      to_date:
+        description: Excluded end date (UTC), format yyyy-mm-dd
+        required: true
+        default: "2025-01-08"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Locate Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome_path="$(command -v google-chrome || true)"
+          if [[ -z "${chrome_path}" ]]; then
+            chrome_path="$(command -v google-chrome-stable || true)"
+          fi
+          if [[ -z "${chrome_path}" ]]; then
+            chrome_path="$(command -v chromium || true)"
+          fi
+          if [[ -z "${chrome_path}" ]]; then
+            echo "No Chrome or Chromium executable was found."
+            exit 1
+          fi
+          echo "CHROME_PATH=${chrome_path}" >> "${GITHUB_ENV}"
+          echo "Using ${chrome_path}"
+
+      - name: Download tick data
+        shell: bash
+        env:
+          FROM_DATE: ${{ inputs.from_date }}
+          TO_DATE: ${{ inputs.to_date }}
+        run: |
+          set -euo pipefail
+          mkdir -p dukascopy_ticks
+
+          download_one() {
+            local instrument="$1"
+            local output_file="$2"
+
+            npx --yes dukascopy-node@latest \
+              -i "${instrument}" \
+              -from "${FROM_DATE}" \
+              -to "${TO_DATE}" \
+              -t tick \
+              -f csv \
+              -dir dukascopy_ticks \
+              -fn "${output_file}" \
+              --chrome-path "${CHROME_PATH}" \
+              --waf-timeout 180000 \
+              --retries 5 \
+              --retry-pause 10000
+          }
+
+          download_one fraidxeur FRAIDXEUR.csv
+          download_one deuidxeur DEUIDXEUR.csv
+          download_one gbridxgbp GBRIDXGBP.csv
+          download_one usa500idxusd USA500IDXUSD.csv
+          download_one jpnidxjpy JPNIDXJPY.csv
+
+          ls -lh dukascopy_ticks/*.csv
+
+      - name: Upload CSV files
+        uses: actions/upload-artifact@v4
+        with:
+          name: dukascopy-trial-csv
+          path: dukascopy_ticks/*.csv
+          if-no-files-found: error
