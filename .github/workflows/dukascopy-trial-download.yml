@@ -10,7 +10,7 @@ on:
       to_date:
         description: Excluded end date (UTC), format yyyy-mm-dd
         required: true
-        default: "2025-01-08"
+        default: "2025-02-01"
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ permissions:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
 
     steps:
       - name: Check out repository
@@ -58,7 +58,7 @@ jobs:
 
           download_one() {
             local instrument="$1"
-            local output_file="$2"
+            local output_stem="$2"
 
             npx --yes dukascopy-node@latest \
               -i "${instrument}" \
@@ -67,24 +67,99 @@ jobs:
               -t tick \
               -f csv \
               -dir dukascopy_ticks \
-              -fn "${output_file}" \
+              -fn "${output_stem}" \
               --chrome-path "${CHROME_PATH}" \
               --waf-timeout 180000 \
               --retries 5 \
               --retry-pause 10000
           }
 
-          download_one fraidxeur FRAIDXEUR.csv
-          download_one deuidxeur DEUIDXEUR.csv
-          download_one gbridxgbp GBRIDXGBP.csv
-          download_one usa500idxusd USA500IDXUSD.csv
-          download_one jpnidxjpy JPNIDXJPY.csv
+          download_one fraidxeur FRAIDXEUR
+          download_one deuidxeur DEUIDXEUR
+          download_one gbridxgbp GBRIDXGBP
+          download_one usa500idxusd USA500IDXUSD
+          download_one jpnidxjpy JPNIDXJPY
 
           ls -lh dukascopy_ticks/*.csv
 
-      - name: Upload CSV files
+      - name: Convert ticks to minute midpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pandas
+          mkdir -p dukascopy_minute
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          source = Path("dukascopy_ticks")
+          destination = Path("dukascopy_minute")
+
+          for path in sorted(source.glob("*.csv*")):
+              frame = pd.read_csv(path)
+              timestamps = pd.to_datetime(
+                  frame["timestamp"], unit="ms", utc=True, errors="coerce"
+              )
+              ask = pd.to_numeric(frame["askPrice"], errors="coerce")
+              bid = pd.to_numeric(frame["bidPrice"], errors="coerce")
+              midpoint = (ask + bid) / 2.0
+
+              data = pd.DataFrame(
+                  {
+                      "timestamp": timestamps,
+                      "askPrice": ask,
+                      "bidPrice": bid,
+                      "midpoint": midpoint,
+                  }
+              ).dropna()
+              data = data.loc[
+                  (data["bidPrice"] > 0)
+                  & (data["askPrice"] >= data["bidPrice"])
+                  & (data["midpoint"] > 0)
+              ].copy()
+              data = data.sort_values("timestamp").drop_duplicates(
+                  "timestamp", keep="last"
+              )
+              data["minute"] = data["timestamp"].dt.floor("min")
+              minute = data.groupby("minute").last()
+              quote_age = (
+                  minute.index
+                  + pd.Timedelta(minutes=1)
+                  - minute["timestamp"]
+              ).dt.total_seconds()
+              minute = minute.loc[quote_age <= 30].copy()
+              minute["minute"] = minute.index
+              minute["lastQuoteMs"] = (
+                  minute["timestamp"].astype("int64") // 1_000_000
+              )
+              minute["quoteAgeSeconds"] = quote_age.loc[minute.index]
+              minute["spread"] = minute["askPrice"] - minute["bidPrice"]
+              minute = minute.drop(columns=["timestamp"])
+
+              name = path.name
+              if name.endswith(".csv.csv"):
+                  name = name[:-8]
+              elif name.endswith(".csv"):
+                  name = name[:-4]
+              output = destination / f"{name}_minute.csv.gz"
+              minute.to_csv(
+                  output,
+                  index=False,
+                  compression="gzip",
+              )
+              print(
+                  f"{name}: {len(minute):,} minute observations",
+                  flush=True,
+              )
+          PY
+
+          ls -lh dukascopy_minute/*.csv.gz
+
+      - name: Upload minute midpoint files
         uses: actions/upload-artifact@v4
         with:
-          name: dukascopy-trial-csv
-          path: dukascopy_ticks/*.csv
+          name: dukascopy-minute-midquotes
+          path: dukascopy_minute/*.csv.gz
           if-no-files-found: error
